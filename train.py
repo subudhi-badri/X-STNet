@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""Training loop + entry point.   Run:  python train.py"""
 
+import argparse
+import random
 import warnings
 
+import numpy as np
 import torch
 import torch.optim as optim
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from tqdm import tqdm
-from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay, roc_auc_score
 
 from dataset import build_loaders, make_binary_labels
 from model import MDSNet
@@ -21,9 +23,19 @@ warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
+def set_seed(seed):
+    """Seed everything that affects training (DataLoader workers are seeded from torch)."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
 def train(model, train_loader, val_loader,
           num_epochs=50, save_path="mdsnet_withprune.pth",
-          prune_per_round=0.05):
+          prune_per_round=0.05, seed=123):
 
     device    = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model     = model.to(device)
@@ -103,7 +115,7 @@ def train(model, train_loader, val_loader,
         # ---- Validation ----
         model.eval()
         v_loss = v_correct = v_total = 0
-        all_preds, all_labels = [], []
+        all_preds, all_labels, all_probs = [], [], []
 
         with torch.no_grad():
             for visuals, specs, batch_lbl, a_lens in tqdm(val_loader,
@@ -126,13 +138,17 @@ def train(model, train_loader, val_loader,
 
                 all_preds.extend(preds.cpu().numpy())
                 all_labels.extend(batch_lbl.cpu().numpy())
+                all_probs.append(torch.softmax(outputs.double(), dim=1).cpu().numpy())
 
         avg_val_loss = v_loss / len(val_loader)
         val_acc      = v_correct / v_total
+        # 4-class AUC: one-vs-rest, macro average (needs every class in the val set)
+        val_auc      = roc_auc_score(all_labels, np.concatenate(all_probs),
+                                     multi_class="ovr", average="macro", labels=[0, 1, 2, 3])
 
         print(f"Epoch [{epoch+1}/{num_epochs}] "
               f"| Train Loss: {avg_train_loss:.4f} Acc: {train_acc:.4f} "
-              f"| Val Loss: {avg_val_loss:.4f} Acc: {val_acc:.4f} "
+              f"| Val Loss: {avg_val_loss:.4f} Acc: {val_acc:.4f} AUC: {val_auc:.4f} "
               f"| LR: {optimizer.param_groups[0]['lr']:.2e}")
 
         train_losses.append(avg_train_loss)
@@ -146,7 +162,7 @@ def train(model, train_loader, val_loader,
             cm, display_labels=["Real-Real", "Fake-Fake", "Real-Fake", "Fake-Real"]
         ).plot(cmap="Blues")
         plt.title(f"Confusion Matrix Epoch {epoch+1}")
-        plt.savefig(f"confusion_matrix_epoch_{epoch+1}.png", dpi=150)
+        plt.savefig(f"confusion_matrix_seed{seed}_epoch_{epoch+1}.png", dpi=150)
         plt.close()
 
         # ---- Save Best Models ----
@@ -185,9 +201,16 @@ def plot_curves(train_losses, val_losses, train_accs, val_accs, path="training_c
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--seed", type=int, default=2024)
+    args = parser.parse_args()
+    set_seed(args.seed)                    # must be before the model is created
+    print(f"Training seed: {args.seed}")
+
     torch.cuda.empty_cache()
 
-    train_loader, val_loader = build_loaders(batch_size=32, num_workers=4)
+
+    train_loader, val_loader = build_loaders(batch_size=32, num_workers=4, seed=42)
 
     model      = MDSNet(lstm_seq_len=None, hidden_size=256, num_layers=1)
     num_epochs = 50
@@ -198,8 +221,10 @@ if __name__ == "__main__":
     train_losses, val_losses, train_accs, val_accs = train(
         model, train_loader, val_loader,
         num_epochs       = num_epochs,
-        save_path        = "corrected_3D.pth",
-        prune_per_round  = 0.10,
+        save_path        = f"xstnetunpruned_seed{args.seed}.pth",
+        prune_per_round  = 0.00,
+        seed             = args.seed,
     )
 
-    plot_curves(train_losses, val_losses, train_accs, val_accs)
+    plot_curves(train_losses, val_losses, train_accs, val_accs,
+                path=f"training_curves_seed{args.seed}.png")
